@@ -1,11 +1,14 @@
 use hbb_common::{
     anyhow::{bail, Context, Result},
+    message_proto::{IdPk, Message as PeerMessage, PublicKey, SignedId},
     protobuf::Message,
     rendezvous_proto::{
-        register_pk_response, rendezvous_message, OnlineRequest, PunchHoleRequest, RegisterPk,
-        RegisterPkResponse, RendezvousMessage, RequestRelay,
+        register_pk_response, rendezvous_message, ConnType, ControlPermissions, NatType,
+        OnlineRequest, PunchHoleRequest, RegisterPeer, RegisterPk, RegisterPkResponse,
+        RelayResponse, RendezvousMessage, RequestRelay,
     },
-    tcp::FramedStream,
+    sodiumoxide::crypto::{secretbox, sign},
+    tcp::{FramedStream, NonceMode, SessionRole},
     udp::FramedSocket,
 };
 use sqlx::{Connection, Row, SqliteConnection};
@@ -333,6 +336,331 @@ fn runtime() -> Result<hbb_common::tokio::runtime::Runtime> {
         .worker_threads(2)
         .enable_all()
         .build()?)
+}
+
+async fn registered_host(
+    addr: SocketAddr,
+    id: &str,
+    key: &str,
+) -> Result<(FramedSocket, sign::PublicKey)> {
+    let mut socket = FramedSocket::new((Ipv4Addr::LOCALHOST, 0)).await?;
+    let (pk, _sk) = sign::gen_keypair();
+    let mut message = RendezvousMessage::new();
+    message.set_register_pk(RegisterPk {
+        id: id.to_owned(),
+        uuid: vec![1; 16].into(),
+        pk: pk.0.to_vec().into(),
+        licence_key: key.to_owned(),
+        ..Default::default()
+    });
+    socket.send(&message, addr).await?;
+    let response = next_host_message(&mut socket).await?;
+    match response.union {
+        Some(rendezvous_message::Union::RegisterPkResponse(response)) => {
+            assert_eq!(response.result, register_pk_response::Result::OK.into());
+        }
+        other => bail!("unexpected public-key registration response: {other:?}"),
+    }
+    message.set_register_peer(RegisterPeer {
+        id: id.to_owned(),
+        licence_key: key.to_owned(),
+        ..Default::default()
+    });
+    socket.send(&message, addr).await?;
+    match next_host_message(&mut socket).await?.union {
+        Some(rendezvous_message::Union::RegisterPeerResponse(response)) => {
+            assert!(!response.request_pk);
+        }
+        other => bail!("unexpected peer registration response: {other:?}"),
+    }
+    Ok((socket, pk))
+}
+
+async fn next_host_message(socket: &mut FramedSocket) -> Result<RendezvousMessage> {
+    let (bytes, _addr) = socket
+        .next_timeout(2_000)
+        .await
+        .context("timed out waiting for registered host message")??;
+    Ok(RendezvousMessage::parse_from_bytes(&bytes)?)
+}
+
+fn check_lan_relay_route(client_force_relay: bool, server_force_relay: bool) -> Result<()> {
+    let relay_server = "127.0.0.1:26017";
+    let temp_dir = unique_temp_dir("hbbs-lan-route-process-test")?;
+    let (port, _child) = spawn_hbbs_in_dir(
+        "server-key",
+        temp_dir,
+        &[
+            ("RELAY-SERVERS", relay_server),
+            ("MASK", "127.0.0.0/8"),
+            ("LOCAL-IP", "127.0.0.1"),
+            (
+                "ALWAYS_USE_RELAY",
+                if server_force_relay { "Y" } else { "N" },
+            ),
+        ],
+    )?;
+    runtime()?.block_on(async move {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+        let (mut host, _pk) = registered_host(addr, "lanhost01", "server-key").await?;
+        let mut viewer = FramedStream::new(addr, None, 1_500).await?;
+        let mut request = RendezvousMessage::new();
+        request.set_punch_hole_request(PunchHoleRequest {
+            id: "lanhost01".to_owned(),
+            licence_key: "server-key".to_owned(),
+            nat_type: NatType::ASYMMETRIC.into(),
+            force_relay: client_force_relay,
+            version: "2.0.5".to_owned(),
+            ..Default::default()
+        });
+        viewer.send(&request).await?;
+        let message = next_host_message(&mut host).await?;
+        if client_force_relay || server_force_relay {
+            match message.union {
+                Some(rendezvous_message::Union::PunchHole(punch)) => {
+                    assert!(
+                        punch.force_relay,
+                        "host must skip direct connection attempts"
+                    );
+                    assert_eq!(punch.nat_type, NatType::SYMMETRIC.into());
+                    assert_eq!(
+                        punch.relay_server, relay_server,
+                        "keep the configured relay port"
+                    );
+                }
+                other => bail!("forced LAN relay must not fetch a local address: {other:?}"),
+            }
+        } else {
+            match message.union {
+                Some(rendezvous_message::Union::FetchLocalAddr(local)) => {
+                    assert_eq!(local.relay_server, relay_server);
+                }
+                other => bail!("normal LAN route must keep local address discovery: {other:?}"),
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn hbbs_client_forced_relay_skips_lan_direct_route_process() -> Result<()> {
+    check_lan_relay_route(true, false)
+}
+
+#[test]
+fn hbbs_server_forced_relay_skips_lan_direct_route_process() -> Result<()> {
+    check_lan_relay_route(false, true)
+}
+
+#[test]
+fn hbbs_unforced_lan_route_keeps_local_address_discovery_process() -> Result<()> {
+    check_lan_relay_route(false, false)
+}
+
+#[test]
+fn hbbs_relay_signalling_preserves_permissions_and_signed_peer_identity_process() -> Result<()> {
+    let (port, child) = spawn_hbbs("-")?;
+    let key = fs::read_to_string(child.temp_dir.join("id_ed25519.pub"))?;
+    let key_bytes = base64::decode(key.trim())?;
+    let server_pk = sign::PublicKey::from_slice(&key_bytes).context("invalid server public key")?;
+    runtime()?.block_on(async move {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+        let (mut host, host_pk) = registered_host(addr, "relayhost01", key.trim()).await?;
+        let mut viewer = FramedStream::new(addr, None, 1_500).await?;
+        let mut message = RendezvousMessage::new();
+        let requested = RequestRelay {
+            id: "relayhost01".to_owned(),
+            uuid: "compatibility-relay-session".to_owned(),
+            relay_server: "127.0.0.1:26017".to_owned(),
+            secure: true,
+            licence_key: key.trim().to_owned(),
+            conn_type: ConnType::DEFAULT_CONN.into(),
+            control_permissions: Some(ControlPermissions {
+                permissions: 0x5555,
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        };
+        message.set_request_relay(requested.clone());
+        viewer.send(&message).await?;
+        let forwarded = match next_host_message(&mut host).await?.union {
+            Some(rendezvous_message::Union::RequestRelay(request)) => request,
+            other => bail!("expected forwarded relay request: {other:?}"),
+        };
+        assert!(!forwarded.socket_addr.is_empty());
+        let mut expected = requested;
+        expected.socket_addr = forwarded.socket_addr.clone();
+        assert_eq!(forwarded, expected);
+
+        let mut host_reply = FramedStream::new(addr, None, 1_500).await?;
+        let mut response = RelayResponse {
+            socket_addr: forwarded.socket_addr,
+            version: "2.0.5".to_owned(),
+            uuid: forwarded.uuid,
+            relay_server: forwarded.relay_server,
+            ..Default::default()
+        };
+        response.set_id("relayhost01".to_owned());
+        message.set_relay_response(response);
+        host_reply.send(&message).await?;
+        let bytes = viewer
+            .next_timeout(2_000)
+            .await
+            .context("missing relay response")??;
+        let response = match RendezvousMessage::parse_from_bytes(&bytes)?.union {
+            Some(rendezvous_message::Union::RelayResponse(response)) => response,
+            other => bail!("expected relay response: {other:?}"),
+        };
+        assert_eq!(response.uuid, "compatibility-relay-session");
+        assert_eq!(response.relay_server, "127.0.0.1:26017");
+        let signed = sign::verify(response.pk(), &server_pk)
+            .map_err(|_| hbb_common::anyhow::anyhow!("invalid signed peer identity"))?;
+        let id_pk = IdPk::parse_from_bytes(&signed)?;
+        assert_eq!(id_pk.id, "relayhost01");
+        assert_eq!(id_pk.pk.as_ref(), host_pk.0.as_slice());
+        Ok(())
+    })
+}
+
+fn check_encrypted_relay_stream(directional: bool) -> Result<()> {
+    let ip =
+        non_loopback_local_ip().context("TCP relay test needs a local non-loopback address")?;
+    let (port, _child) = spawn_hbbr("server-key")?;
+    runtime()?.block_on(async move {
+        // Both endpoints initiate outgoing sockets. The host has no TCP listener.
+        let addr = SocketAddr::new(ip, port);
+        let mut viewer = FramedStream::new(addr, None, 2_000).await?;
+        let mut host = FramedStream::new(addr, None, 2_000).await?;
+        let mut request = RendezvousMessage::new();
+        request.set_request_relay(RequestRelay {
+            id: "relayhost01".to_owned(),
+            uuid: "encrypted-relay-session".to_owned(),
+            licence_key: "server-key".to_owned(),
+            ..Default::default()
+        });
+        viewer.send(&request).await?;
+        host.send(&request).await?;
+
+        let (host_pk, host_sk) = sign::gen_keypair();
+        let identity = IdPk {
+            id: "relayhost01".to_owned(),
+            pk: host_pk.0.to_vec().into(),
+            secure_channel: if directional { 1 } else { 0 },
+            ..Default::default()
+        };
+        let mut handshake = PeerMessage::new();
+        handshake.set_signed_id(SignedId {
+            id: sign::sign(&identity.write_to_bytes()?, &host_sk).into(),
+            ..Default::default()
+        });
+        host.send(&handshake).await?;
+        let received = viewer
+            .next_timeout(2_000)
+            .await
+            .context("missing relayed signed identity")??;
+        assert_eq!(received.as_ref(), handshake.write_to_bytes()?.as_slice());
+        handshake.set_public_key(PublicKey {
+            asymmetric_value: vec![7; 32].into(),
+            symmetric_value: vec![8; 96].into(),
+            ..Default::default()
+        });
+        viewer.send(&handshake).await?;
+        let received = host
+            .next_timeout(2_000)
+            .await
+            .context("missing relayed handshake proof")??;
+        assert_eq!(received.as_ref(), handshake.write_to_bytes()?.as_slice());
+
+        let key = secretbox::gen_key();
+        viewer.set_key_with_mode(
+            key.clone(),
+            if directional {
+                NonceMode::Directional(SessionRole::Viewer)
+            } else {
+                NonceMode::Legacy
+            },
+        );
+        host.set_key_with_mode(
+            key,
+            if directional {
+                NonceMode::Directional(SessionRole::Host)
+            } else {
+                NonceMode::Legacy
+            },
+        );
+
+        let video_frame: Vec<u8> = (0..262_144).map(|i| (i % 251) as u8).collect();
+        host.send_raw(video_frame.clone()).await?;
+        let decoded = viewer
+            .next_timeout(5_000)
+            .await
+            .context("missing relayed frame")??;
+        assert_eq!(decoded.as_ref(), video_frame.as_slice());
+        viewer.send_raw(b"viewer input bytes".to_vec()).await?;
+        let decoded = host
+            .next_timeout(2_000)
+            .await
+            .context("missing relayed input")??;
+        assert_eq!(decoded.as_ref(), b"viewer input bytes");
+        drop(viewer);
+        let end = hbb_common::tokio::time::timeout(Duration::from_secs(2), host.next())
+            .await
+            .context("relay did not close after its peer disconnected")?;
+        assert!(end.is_none(), "relay must close when its peer disconnects");
+        Ok(())
+    })
+}
+
+#[test]
+fn hbbr_outbound_sockets_relay_legacy_encrypted_session_process() -> Result<()> {
+    check_encrypted_relay_stream(false)
+}
+
+#[test]
+fn hbbr_outbound_sockets_relay_directional_encrypted_session_process() -> Result<()> {
+    check_encrypted_relay_stream(true)
+}
+
+#[test]
+fn hbbr_concurrent_endpoints_pair_without_losing_sessions_process() -> Result<()> {
+    let ip =
+        non_loopback_local_ip().context("TCP relay test needs a local non-loopback address")?;
+    let (port, _child) = spawn_hbbr("server-key")?;
+    runtime()?.block_on(async move {
+        let addr = SocketAddr::new(ip, port);
+        let sessions = (0..16u8).map(|index| async move {
+            let (mut viewer, mut host) = hbb_common::tokio::try_join!(
+                FramedStream::new(addr, None, 2_000),
+                FramedStream::new(addr, None, 2_000),
+            )?;
+            let mut request = RendezvousMessage::new();
+            request.set_request_relay(RequestRelay {
+                uuid: format!("concurrent-relay-session-{index}"),
+                licence_key: "server-key".to_owned(),
+                ..Default::default()
+            });
+            hbb_common::tokio::try_join!(viewer.send(&request), host.send(&request))?;
+            let payload = vec![index; 4_096];
+            host.send_raw(payload.clone()).await?;
+            let received = viewer
+                .next_timeout(3_000)
+                .await
+                .context("concurrent relay session lost its endpoint")??;
+            assert_eq!(received.as_ref(), payload.as_slice());
+            viewer.send_raw(vec![index]).await?;
+            let received = host
+                .next_timeout(2_000)
+                .await
+                .context("missing relay reply")??;
+            assert_eq!(received.as_ref(), &[index]);
+            Ok::<(), hbb_common::anyhow::Error>(())
+        });
+        for result in hbb_common::futures::future::join_all(sessions).await {
+            result?;
+        }
+        Ok(())
+    })
 }
 
 fn temp_db_path(dir: &Path) -> PathBuf {

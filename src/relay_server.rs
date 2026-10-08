@@ -575,8 +575,11 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                     return;
                 }
                 if !rf.uuid.is_empty() {
-                    let mut pending = PEERS.lock().await.remove(&rf.uuid);
+                    // Keep the empty lookup and insertion atomic for simultaneous endpoints.
+                    let mut peers = PEERS.lock().await;
+                    let mut pending = peers.remove(&rf.uuid);
                     if let Some(pending) = pending.as_mut() {
+                        drop(peers);
                         log::info!("Relayrequest {} from {} got paired", rf.uuid, addr);
                         let peer_a_ip = pending.ip.clone();
                         let peer_b_ip = addr.ip().to_string();
@@ -632,7 +635,6 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                     } else {
                         log::info!("New relay request {} from {}", rf.uuid, addr);
                         let ip = addr.ip().to_string();
-                        let mut peers = PEERS.lock().await;
                         prune_expired_pending_relays(&mut peers);
                         let pending_for_ip = peers.values().filter(|peer| peer.ip == ip).count();
                         if let Some(reason) =

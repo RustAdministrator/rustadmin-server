@@ -45,10 +45,18 @@ jobs:
 
     steps:
       
-      - name: Checkout
+      - name: Checkout server
         uses: actions/checkout@v3
         with:
           submodules: recursive
+          path: rustadmin-server
+
+      - name: Checkout hbb_common
+        uses: actions/checkout@v3
+        with:
+          repository: RustAdministrator/hbb_common
+          ref: 260ee26c30be4fdd0d8158cb31516511e54641ec
+          path: hbb_common
 
       - name: Install toolchain
         uses: actions-rs/toolchain@v1
@@ -64,20 +72,20 @@ jobs:
         uses: actions-rs/cargo@v1
         with:
           command: build
-          args: --release --all-features --target=${{ matrix.job.target }}
+          args: --manifest-path rustadmin-server/Cargo.toml --locked --release --all-features --target=${{ matrix.job.target }}
           use-cross: true  
 
       - name: Exec chmod
-        run: chmod -v a+x target/${{ matrix.job.target }}/release/*
+        run: chmod -v a+x rustadmin-server/target/${{ matrix.job.target }}/release/*
 
       - name: Publish Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: binaries-linux-${{ matrix.job.name }}
           path: |
-            target/${{ matrix.job.target }}/release/hbbr
-            target/${{ matrix.job.target }}/release/hbbs
-            target/${{ matrix.job.target }}/release/rustadmin-utils
+            rustadmin-server/target/${{ matrix.job.target }}/release/hbbr
+            rustadmin-server/target/${{ matrix.job.target }}/release/hbbs
+            rustadmin-server/target/${{ matrix.job.target }}/release/rustadmin-utils
           if-no-files-found: error
 
   build-win:
@@ -86,10 +94,18 @@ jobs:
 
     steps:
       
-      - name: Checkout
+      - name: Checkout server
         uses: actions/checkout@v3
         with:
           submodules: recursive
+          path: rustadmin-server
+
+      - name: Checkout hbb_common
+        uses: actions/checkout@v3
+        with:
+          repository: RustAdministrator/hbb_common
+          ref: 260ee26c30be4fdd0d8158cb31516511e54641ec
+          path: hbb_common
 
       - name: Install toolchain
         uses: actions-rs/toolchain@v1
@@ -103,9 +119,11 @@ jobs:
 
       - name: Build
         uses: actions-rs/cargo@v1
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-feature=+crt-static'
         with:
           command: build
-          args: --release --all-features --target=x86_64-pc-windows-msvc
+          args: --manifest-path rustadmin-server/Cargo.toml --locked --release --all-features --target=x86_64-pc-windows-msvc
           use-cross: true
 
       - name: Install NSIS
@@ -128,14 +146,14 @@ jobs:
           certificate: '${{ secrets.WINDOWS_PFX_BASE64 }}'
           password: '${{ secrets.WINDOWS_PFX_PASSWORD }}'
           certificatesha1: '${{ secrets.WINDOWS_PFX_SHA1_THUMBPRINT }}'
-          folder: 'target\x86_64-pc-windows-msvc\release'
+          folder: 'rustadmin-server\target\x86_64-pc-windows-msvc\release'
           recursive: false
 
       - name: Build UI browser file
         run: |
           npm i
           npm run build
-        working-directory: ./ui/html
+        working-directory: ./rustadmin-server/ui/html
 
       - name: Build UI setup file
         run: |
@@ -148,7 +166,7 @@ jobs:
           mkdir SignOutput
           mv RustAdminServer.Setup.exe SignOutput\
           mv ..\target\x86_64-pc-windows-msvc\release\*.exe SignOutput\
-        working-directory: ./ui
+        working-directory: ./rustadmin-server/ui
 
       - name: Sign UI setup file 
         uses: GermanBluefox/code-sign-action@v7
@@ -157,7 +175,7 @@ jobs:
           certificate: '${{ secrets.WINDOWS_PFX_BASE64 }}'
           password: '${{ secrets.WINDOWS_PFX_PASSWORD }}'
           certificatesha1: '${{ secrets.WINDOWS_PFX_SHA1_THUMBPRINT }}'
-          folder: './ui/SignOutput'
+          folder: './rustadmin-server/ui/SignOutput'
           recursive: false
 
       - name: Publish Artifacts
@@ -165,10 +183,10 @@ jobs:
         with:
           name: binaries-windows-x86_64
           path: |
-            ui\SignOutput\hbbr.exe
-            ui\SignOutput\hbbs.exe
-            ui\SignOutput\rustadmin-utils.exe
-            ui\SignOutput\RustAdminServer.Setup.exe
+            rustadmin-server\ui\SignOutput\hbbr.exe
+            rustadmin-server\ui\SignOutput\hbbs.exe
+            rustadmin-server\ui\SignOutput\rustadmin-utils.exe
+            rustadmin-server\ui\SignOutput\RustAdminServer.Setup.exe
           if-no-files-found: error
 
   # github (draft) release with all binaries

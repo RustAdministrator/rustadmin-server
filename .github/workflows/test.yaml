@@ -1,0 +1,47 @@
+name: test
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches:
+      - main
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout server
+        uses: actions/checkout@v3
+        with:
+          submodules: recursive
+          path: rustadmin-server
+
+      - name: Checkout hbb_common
+        uses: actions/checkout@v3
+        with:
+          repository: RustAdministrator/hbb_common
+          ref: 260ee26c30be4fdd0d8158cb31516511e54641ec
+          path: hbb_common
+
+      - name: Install toolchain
+        uses: actions-rs/toolchain@v1
+        with:
+          toolchain: "1.90"
+          override: true
+          default: true
+          profile: minimal
+
+      - name: Test
+        uses: actions-rs/cargo@v1
+        with:
+          command: test
+          args: --manifest-path rustadmin-server/Cargo.toml --locked --all-features --all-targets -- --test-threads=1

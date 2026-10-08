@@ -1,3 +1,16 @@
+rustadmin-server (2.0.5) UNRELEASED; urgency=medium
+
+  * Update the server protocol dependency to hbb_common 2.0.5.
+  * Document LAN deployment with a configurable client-reachable relay and
+    persisted shared server keys.
+  * Support genuine forced relay routing on a LAN when the viewer enables
+    Always connect via relay for a saved peer or ALWAYS_USE_RELAY=Y is enabled
+    on hbbs.
+  * Make pending relay-session socket pairing atomic when both endpoints connect
+    simultaneously.
+
+ -- RustAdministrator <rustadministrator@users.noreply.github.com>  Thu, 08 Oct 2026 00:00:00 +0900
+
 rustadmin-server (2.0.0) UNRELEASED; urgency=medium
 
   * Rebrand server packages and service names for RustAdmin.
